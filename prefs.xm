@@ -290,6 +290,7 @@ static void pl_lazyLoadBundleCore(id self, SEL _cmd, PSSpecifier *specifier, voi
 	PLLog(@"%%orig is %p.", _orig);
 
 	_orig(self, _cmd, specifier); // NB: This removes the PSLazilyLoadedBundleKey property.
+	if (![bundlePath length]) { [bundlePath release]; return; }
 	NSBundle *bundle = [NSBundle bundleWithPath:bundlePath];
 	NSError *error = nil;
 	if(![bundle isLoaded] && ![bundle loadAndReturnError:&error]) {
@@ -316,6 +317,8 @@ static void pl_lazyLoadBundleCore(id self, SEL _cmd, PSSpecifier *specifier, voi
 %end
 %end
 
+// iOS 27 已经提供该方法，保留系统导航实现。
+%group LegacyController
 %hook PSListController
 %new
 - (PSViewController *)controllerForSpecifier:(PSSpecifier *)specifier
@@ -342,6 +345,8 @@ static void pl_lazyLoadBundleCore(id self, SEL _cmd, PSSpecifier *specifier, voi
 	}
 	return [result autorelease];
 }
+%end
+
 %end
 
 %group Rootful
@@ -488,6 +493,9 @@ static void pl_lazyLoadBundleCore(id self, SEL _cmd, PSSpecifier *specifier, voi
 	PLLog(@"libprefs loaded!");
 	_Firmware_lt_60 = kCFCoreFoundationVersionNumber < 793.00;
 	%init;
+    if (![PSListController instancesRespondToSelector:@selector(controllerForSpecifier:)]) {
+        %init(LegacyController);
+    }
 
 	if(_Firmware_lt_60) {
 		%init(Firmware_lt_60);

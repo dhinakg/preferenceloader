@@ -22,12 +22,12 @@ static NSString **pPSTableCellUseEtchedAppearanceKey = NULL;
 static BOOL _Firmware_lt_60 = NO;
 /* }}} */
 
-%hook PrefsListController
 static NSMutableArray *_loadedSpecifiers = nil;
 static NSInteger _extraPrefsGroupSectionID = 0;
 
 /* {{{ iPad Hooks */
 %group iPad
+%hook PrefsListController
 - (NSString *)tableView:(UITableView *)view titleForHeaderInSection:(NSInteger)section {
 	if([_loadedSpecifiers count] == 0) return %orig;
 	if(section == _extraPrefsGroupSectionID) return _Firmware_lt_60 ? @"Extensions" : NULL;
@@ -40,6 +40,7 @@ static NSInteger _extraPrefsGroupSectionID = 0;
 	return %orig;
 }
 %end
+%end
 /* }}} */
 
 static NSInteger PSSpecifierSort(PSSpecifier *a1, PSSpecifier *a2, void *context) {
@@ -48,6 +49,7 @@ static NSInteger PSSpecifierSort(PSSpecifier *a1, PSSpecifier *a2, void *context
 	return [string1 localizedCaseInsensitiveCompare:string2];
 }
 
+%hook PrefsListController
 - (id)specifiers {
 	bool first = (MSHookIvar<id>(self, "_specifiers") == nil);
 	if(first) {
@@ -133,7 +135,183 @@ static NSInteger PSSpecifierSort(PSSpecifier *a1, PSSpecifier *a2, void *context
 }
 %end
 
+#if ROOTLESS
+#import <objc/runtime.h>
+
+// 使用独立列表，避免读取 SwiftUI 宿主的私有字段。
+extern NSString *const PSLazilyLoadedBundleKey;
+@interface PSListController (PL27Detail)
+- (void)lazyLoadBundle:(PSSpecifier *)specifier;
+- (PSViewController *)controllerForSpecifier:(PSSpecifier *)specifier;
+@end
+@interface PL27ListController : PSListController
+@end
+
+// 使用独立 UIKit 栈承接原生推入和交互式返回，不改写 SwiftUI 的路由。
+@interface PL27Navigation : UINavigationController <UINavigationControllerDelegate>
+@end
+@implementation PL27Navigation
+- (void)navigationController:(UINavigationController *)nav willShowViewController:(UIViewController *)vc animated:(BOOL)animated {
+    [nav setNavigationBarHidden:(vc == nav.viewControllers.firstObject) animated:animated];
+}
+- (void)navigationController:(UINavigationController *)nav didShowViewController:(UIViewController *)vc animated:(BOOL)animated {
+    if (nav.viewControllers.count != 1 || !nav.parentViewController) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (nav.viewControllers.count != 1 || !nav.parentViewController) return;
+        nav.delegate = nil;
+        [nav willMoveToParentViewController:nil];
+        [nav.view removeFromSuperview];
+        [nav removeFromParentViewController];
+    });
+}
+@end
+
+@implementation PL27ListController
+- (void)tableView:(UITableView *)table didSelectRowAtIndexPath:(NSIndexPath *)index {
+    [table deselectRowAtIndexPath:index animated:YES];
+    if (self.presentedViewController) return;
+    PSSpecifier *spec = [self specifierAtIndexPath:index];
+    if (!spec) return;
+    if ([spec propertyForKey:PSLazilyLoadedBundleKey]) [self lazyLoadBundle:spec];
+    UIViewController *child = [self controllerForSpecifier:spec];
+    if (!child) {
+        NSLog(@"[PL27] 无法创建详情页 %@", spec.name);
+        return;
+    }
+    child.title = spec.name;
+    UIViewController *root = self.view.window.rootViewController;
+    if (!root || root.presentedViewController) return;
+    for (UIViewController *existing in root.childViewControllers)
+        if ([existing isKindOfClass:[PL27Navigation class]]) return;
+    UIViewController *home = [[[UIViewController alloc] init] autorelease];
+    home.title = self.navigationController.navigationBar.topItem.title ?: [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleDisplayName"];
+    home.view.backgroundColor = UIColor.systemGroupedBackgroundColor;
+    // 滑动期间使用首页快照，让系统获得原生视差动画，返回后立即移除。
+    UIView *snapshot = [root.view snapshotViewAfterScreenUpdates:NO];
+    snapshot.frame = home.view.bounds;
+    snapshot.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    if (snapshot) [home.view addSubview:snapshot];
+    PL27Navigation *nav = [[[PL27Navigation alloc] initWithRootViewController:home] autorelease];
+    [nav setNavigationBarHidden:YES animated:NO];
+    [root addChildViewController:nav];
+    nav.view.frame = root.view.bounds;
+    nav.view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    [root.view addSubview:nav.view];
+    [nav didMoveToParentViewController:root];
+    [nav.view layoutIfNeeded];
+    nav.delegate = nav;
+    [nav pushViewController:child animated:YES];
+}
+- (NSMutableArray *)specifiers {
+    if (_specifiers) return _specifiers;
+    _specifiers = [[NSMutableArray alloc] init];
+    NSString *base = @"/var/jb/Library/PreferenceLoader/Preferences";
+    NSError *error = nil;
+    NSArray *files = [[NSFileManager defaultManager] subpathsOfDirectoryAtPath:base error:&error];
+    if (error) NSLog(@"[PL27] 读取目录失败 %@", error);
+    for (NSString *file in files) {
+        if (![file.pathExtension.lowercaseString isEqualToString:@"plist"]) continue;
+        @try {
+            NSString *path = [base stringByAppendingPathComponent:file];
+            NSDictionary *plist = [NSDictionary dictionaryWithContentsOfFile:path];
+            NSDictionary *entry = plist[@"entry"];
+            if (![entry isKindOfClass:[NSDictionary class]]) continue;
+            if (![PSSpecifier environmentPassesPreferenceLoaderFilter:plist[@"filter"] ?: plist[PLFilterKey]] ||
+                ![PSSpecifier environmentPassesPreferenceLoaderFilter:entry[PLFilterKey]]) continue;
+            NSArray *items = [self specifiersFromEntry:entry
+                sourcePreferenceLoaderBundlePath:path.stringByDeletingLastPathComponent
+                title:file.lastPathComponent.stringByDeletingPathExtension];
+            if (items.count) [_specifiers addObjectsFromArray:items];
+        } @catch (NSException *exception) {
+            NSLog(@"[PL27] 跳过 %@ %@", file, exception.name);
+        }
+    }
+    [_specifiers sortUsingComparator:^NSComparisonResult(PSSpecifier *a, PSSpecifier *b) {
+        return [(a.name ?: @"") localizedCaseInsensitiveCompare:(b.name ?: @"")];
+    }];
+    if (_specifiers.count) [_specifiers insertObject:[PSSpecifier groupSpecifierWithName:nil] atIndex:0];
+    return _specifiers;
+}
+@end
+
+// 只在首页的 SwiftUI 集合视图末尾挂载，系统各分区仍由 SwiftUI 管理。
+static char PL27FooterKey;
+static char PL27InsetKey;
+static char PL27PendingKey;
+
+static BOOL PL27IsSidebar(UICollectionView *view) {
+    NSString *name = NSStringFromClass([view.dataSource class]);
+    return [name containsString:@"SettingsSidebarListItemIdentifier"];
+}
+
+static void PL27Layout(UICollectionView *view) {
+    PL27ListController *list = objc_getAssociatedObject(view, &PL27FooterKey);
+    if (!list || !view.window || !list.specifiers.count) return;
+    CGFloat width = view.bounds.size.width;
+    if (width < 1) return;
+    UITableView *table = [list table];
+    CGFloat height = MAX(table.contentSize.height, 52 * list.specifiers.count + 32);
+    CGRect frame = CGRectMake(0, ceil(view.contentSize.height), width, ceil(height));
+    if (!CGRectEqualToRect(list.view.frame, frame)) list.view.frame = frame;
+    CGFloat previous = [objc_getAssociatedObject(view, &PL27InsetKey) doubleValue];
+    UIEdgeInsets inset = view.contentInset;
+    if (fabs(previous - height) > 0.5 || inset.bottom < height - 0.5) {
+        inset.bottom = MAX(0, inset.bottom - previous) + height;
+        objc_setAssociatedObject(view, &PL27InsetKey, @(height), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        view.contentInset = inset;
+    }
+}
+
+static void PL27Mount(UICollectionView *view) {
+    if (!view.window || !PL27IsSidebar(view)) return;
+    if (objc_getAssociatedObject(view, &PL27FooterKey)) { PL27Layout(view); return; }
+    UIResponder *owner = view.nextResponder;
+    while (owner && ![owner isKindOfClass:[UIViewController class]]) owner = owner.nextResponder;
+    if (!owner) return;
+    UIViewController *host = (UIViewController *)owner;
+    PL27ListController *list = [[[PL27ListController alloc] init] autorelease];
+    objc_setAssociatedObject(view, &PL27FooterKey, list, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    [host addChildViewController:list];
+    UIView *panel = list.view;
+    panel.hidden = !list.specifiers.count;
+    panel.frame = CGRectMake(0, view.contentSize.height, view.bounds.size.width, 180);
+    panel.accessibilityIdentifier = @"PL27Sidebar";
+    UITableView *table = [list table];
+    table.scrollEnabled = NO;
+    table.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
+    [view addSubview:panel];
+    [list didMoveToParentViewController:host];
+    [panel layoutIfNeeded];
+    PL27Layout(view);
+}
+
+%group Settings27
+%hook UICollectionView
+- (void)layoutSubviews {
+    %orig;
+    if (objc_getAssociatedObject(self, &PL27FooterKey)) {
+        PL27Layout(self);
+    } else if (self.window && PL27IsSidebar(self) && !objc_getAssociatedObject(self, &PL27PendingKey)) {
+        objc_setAssociatedObject(self, &PL27PendingKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            PL27Mount(self);
+            objc_setAssociatedObject(self, &PL27PendingKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        });
+    }
+}
+%end
+%end
+#endif
+
 %ctor {
+#if ROOTLESS
+	if (@available(iOS 27.0, *)) {
+		if ([[NSBundle mainBundle].bundleIdentifier isEqualToString:@"com.apple.Preferences"]) {
+			%init(Settings27);
+		}
+		return;
+	}
+#endif
 	Class targetRootClass = objc_getClass("PSUIPrefsListController");
 	if (targetRootClass == Nil) {
 		targetRootClass = objc_getClass("PrefsListController");
@@ -146,7 +324,7 @@ static NSInteger PSSpecifierSort(PSSpecifier *a1, PSSpecifier *a2, void *context
 
 	_Firmware_lt_60 = kCFCoreFoundationVersionNumber < 793.00;
 	if(([UIDevice instancesRespondToSelector:@selector(isWildcat)] && [[UIDevice currentDevice] isWildcat]))
-		%init(iPad);
+		%init(iPad, PrefsListController = targetRootClass);
 
 	void *preferencesHandle = dlopen("/System/Library/PrivateFrameworks/Preferences.framework/Preferences", RTLD_LAZY | RTLD_NOLOAD);
 	if(preferencesHandle) {
