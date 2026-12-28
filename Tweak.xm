@@ -138,13 +138,117 @@ static NSInteger PSSpecifierSort(PSSpecifier *a1, PSSpecifier *a2, void *context
 #if ROOTLESS
 #import <objc/runtime.h>
 
+#import <CoreSpotlight/CoreSpotlight.h>
+
+static NSString *const PL27Domain = @"org.preferenceloader.PluginSettings";
+static char PL27IDKey;
+static NSDictionary *PL27Icons;
+
+@interface CSSearchableItemAttributeSet (PL27Attributes)
+- (void)setThumbnailBundleID:(NSString *)identifier;
+- (void)setSubtitle:(NSString *)subtitle;
+@end
+@interface NSObject (PL27IconServices)
+- (id)initWithCGImage:(CGImageRef)image scale:(CGFloat)scale;
+- (id)initWithImages:(NSArray *)images;
+@end
+
+// 只解析本插件写入的缩略图标识，其他图标交给系统处理。
+%group PL27IconsGroup
+%hook ISIconFactory
+- (id)initWithBundleIdentifier:(NSString *)identifier {
+    if ([identifier hasPrefix:@"org.preferenceloader.PluginSettings."]) {
+        UIImage *image;
+        @synchronized (PL27Domain) {
+            image = [[PL27Icons[identifier] retain] autorelease];
+        }
+        Class imageClass = NSClassFromString(@"ISImage");
+        if (image.CGImage && [imageClass instancesRespondToSelector:@selector(initWithCGImage:scale:)] &&
+            [self respondsToSelector:@selector(initWithImages:)]) {
+            id icon = [[[imageClass alloc] initWithCGImage:image.CGImage scale:image.scale] autorelease];
+            if (icon) return [(id)self initWithImages:@[icon]];
+        }
+    }
+    return %orig;
+}
+%end
+%end
+
+// 由系统负责匹配、排序和渲染。使用相对文件名区分同名插件。
+static void PL27Index(NSArray *specs) {
+    if (![CSSearchableIndex isIndexingAvailable]) return;
+    NSMutableDictionary *icons = [NSMutableDictionary dictionary];
+    NSMutableArray *items = [NSMutableArray array];
+    NSMutableArray *keys = [NSMutableArray array];
+    for (PSSpecifier *spec in specs) {
+        NSString *key = objc_getAssociatedObject(spec, &PL27IDKey);
+        if (!key || !spec.name.length) continue;
+        CSSearchableItemAttributeSet *a = [[[CSSearchableItemAttributeSet alloc]
+            initWithItemContentType:@"com.apple.systempreference.prefpane"] autorelease];
+        a.title = spec.name;
+        a.subject = spec.name;
+        a.identifier = @"PluginSettings";
+        a.contentDescription = @"插件设置";
+        a.rankingHint = @98;
+        if ([a respondsToSelector:@selector(setSubtitle:)]) [a setSubtitle:a.contentDescription];
+        UIImage *image = [spec propertyForKey:@"iconImage"];
+        if ([image isKindOfClass:[UIImage class]] && image.CGImage) icons[key] = image;
+        if ([a respondsToSelector:@selector(setThumbnailBundleID:)])
+            [a setThumbnailBundleID:icons[key] ? key : @"com.apple.Preferences"];
+        NSString *path = [key stringByAddingPercentEncodingWithAllowedCharacters:NSCharacterSet.URLPathAllowedCharacterSet];
+        a.URL = [NSURL URLWithString:[@"settings-navigation://org.preferenceloader.PluginSettings/" stringByAppendingString:path]];
+        CSSearchableItem *item = [[[CSSearchableItem alloc] initWithUniqueIdentifier:key
+            domainIdentifier:PL27Domain attributeSet:a] autorelease];
+        [items addObject:item];
+        [keys addObject:key];
+    }
+    @synchronized (PL27Domain) {
+        [PL27Icons release];
+        PL27Icons = [icons copy];
+    }
+    // 仅清理上次登记且本次已消失的插件，不重建系统索引。
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        CSSearchableIndex *index = [CSSearchableIndex defaultSearchableIndex];
+        NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+        NSMutableArray *stale = [NSMutableArray array];
+        for (NSString *old in [defaults stringArrayForKey:PL27Domain])
+            if ([old hasPrefix:@"org.preferenceloader.PluginSettings."] && ![keys containsObject:old])
+                [stale addObject:old];
+        if (stale.count) [index deleteSearchableItemsWithIdentifiers:stale completionHandler:^(NSError *error) {
+            if (error) NSLog(@"[PL27] 清理搜索条目失败 %@", error);
+        }];
+        [defaults setObject:keys forKey:PL27Domain];
+        if (items.count) [index indexSearchableItems:items completionHandler:^(NSError *error) {
+            if (error) NSLog(@"[PL27] 写入搜索条目失败 %@", error);
+        }];
+    });
+}
+
+// 读取原生结果的索引标识，不依赖显示文本、排序或行号。
+static NSString *PL27ResultID(id node, NSUInteger depth) {
+    if (!node || depth > 6) return nil;
+    if ([node respondsToSelector:@selector(accessibilityIdentifier)]) {
+        NSString *key = [node accessibilityIdentifier];
+        if ([key hasPrefix:@"org.preferenceloader.PluginSettings."]) return key;
+    }
+    NSArray *children = [node respondsToSelector:@selector(accessibilityElements)] ? [node accessibilityElements] : nil;
+    if (!children.count && [node isKindOfClass:[UIView class]]) children = [node subviews];
+    for (id child in children) {
+        NSString *key = PL27ResultID(child, depth + 1);
+        if (key) return key;
+    }
+    return nil;
+}
+
 // 使用独立列表，避免读取 SwiftUI 宿主的私有字段。
 extern NSString *const PSLazilyLoadedBundleKey;
 @interface PSListController (PL27Detail)
 - (void)lazyLoadBundle:(PSSpecifier *)specifier;
 - (PSViewController *)controllerForSpecifier:(PSSpecifier *)specifier;
 @end
-@interface PL27ListController : PSListController
+@interface PL27ListController : PSListController <UIGestureRecognizerDelegate>
+- (void)pl27Open:(PSSpecifier *)spec;
 @property(nonatomic, retain) UIView *pl27Preview;
 @end
 
@@ -212,9 +316,39 @@ extern NSString *const PSLazilyLoadedBundleKey;
 
 - (void)tableView:(UITableView *)table didSelectRowAtIndexPath:(NSIndexPath *)index {
     [table deselectRowAtIndexPath:index animated:YES];
-    if (self.presentedViewController) return;
-    PSSpecifier *spec = [self specifierAtIndexPath:index];
+    [self pl27Open:[self specifierAtIndexPath:index]];
+}
+
+- (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gesture {
+    return self.parentViewController.navigationItem.searchController.isActive;
+}
+
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gesture shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other {
+    return YES;
+}
+
+- (void)pl27SelectResult:(UITapGestureRecognizer *)tap {
+    UICollectionView *view = (UICollectionView *)tap.view;
+    UISearchController *search = self.parentViewController.navigationItem.searchController;
+    if (!search.isActive) return;
+    NSIndexPath *path = [view indexPathForItemAtPoint:[tap locationInView:view]];
+    if (!path) return;
+    NSString *key = PL27ResultID([view cellForItemAtIndexPath:path], 0);
+    if (!key) return;
+    for (PSSpecifier *spec in self.specifiers) {
+        if (![key isEqual:objc_getAssociatedObject(spec, &PL27IDKey)]) continue;
+        // 保留原生搜索界面作为返回目标，只收起键盘。
+        [search.searchBar.searchTextField resignFirstResponder];
+        [self pl27Open:spec];
+        break;
+    }
+}
+
+- (void)pl27Open:(PSSpecifier *)spec {
     if (!spec) return;
+    UIViewController *presented = self.presentedViewController;
+    UISearchController *search = self.parentViewController.navigationItem.searchController;
+    if (presented && (presented != search || !search.isActive || search.presentedViewController)) return;
     if ([spec propertyForKey:PSLazilyLoadedBundleKey]) [self lazyLoadBundle:spec];
     UIViewController *child = [self controllerForSpecifier:spec];
     if (!child) {
@@ -229,7 +363,7 @@ extern NSString *const PSLazilyLoadedBundleKey;
     UIViewController *home = [[[UIViewController alloc] init] autorelease];
     home.title = self.navigationController.navigationBar.topItem.title ?: [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleDisplayName"];
     home.view.backgroundColor = UIColor.systemGroupedBackgroundColor;
-    // 滑动期间使用首页快照，让系统获得原生视差动画，返回后立即移除。
+    // 滑动期间使用当前页面快照，让系统获得原生视差动画，返回后立即移除。
     UIView *snapshot = [root.view snapshotViewAfterScreenUpdates:NO];
     snapshot.frame = home.view.bounds;
     snapshot.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
@@ -264,7 +398,13 @@ extern NSString *const PSLazilyLoadedBundleKey;
             NSArray *items = [self specifiersFromEntry:entry
                 sourcePreferenceLoaderBundlePath:path.stringByDeletingLastPathComponent
                 title:file.lastPathComponent.stringByDeletingPathExtension];
-            if (items.count) [_specifiers addObjectsFromArray:items];
+            NSUInteger number = 0;
+            for (PSSpecifier *item in items) {
+                NSString *key = [NSString stringWithFormat:@"%@.%@.%lu", PL27Domain,
+                    file.stringByDeletingPathExtension, (unsigned long)number++];
+                objc_setAssociatedObject(item, &PL27IDKey, key, OBJC_ASSOCIATION_COPY_NONATOMIC);
+                [_specifiers addObject:item];
+            }
         } @catch (NSException *exception) {
             NSLog(@"[PL27] 跳过 %@ %@", file, exception.name);
         }
@@ -272,6 +412,7 @@ extern NSString *const PSLazilyLoadedBundleKey;
     [_specifiers sortUsingComparator:^NSComparisonResult(PSSpecifier *a, PSSpecifier *b) {
         return [(a.name ?: @"") localizedCaseInsensitiveCompare:(b.name ?: @"")];
     }];
+    NSLog(@"[PL27] 已生成 %lu 个条目", (unsigned long)_specifiers.count);
     if (_specifiers.count) [_specifiers insertObject:[PSSpecifier groupSpecifierWithName:nil] atIndex:0];
     return _specifiers;
 }
@@ -290,6 +431,25 @@ static BOOL PL27IsSidebar(UICollectionView *view) {
 static void PL27Layout(UICollectionView *view) {
     PL27ListController *list = objc_getAssociatedObject(view, &PL27FooterKey);
     if (!list || !view.window || !list.specifiers.count) return;
+    // 首页与搜索结果复用同一数据源，搜索期间只撤销插件占用的空间。
+    BOOL searching = list.parentViewController.navigationItem.searchController.isActive;
+    list.pl27Preview.hidden = searching;
+    if (searching) {
+        list.view.hidden = YES;
+        CGFloat added = [objc_getAssociatedObject(view, &PL27InsetKey) doubleValue];
+        if (added > 0) {
+            objc_setAssociatedObject(view, &PL27InsetKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            UIEdgeInsets inset = view.contentInset;
+            inset.bottom = MAX(0, inset.bottom - added);
+            view.contentInset = inset;
+        }
+        return;
+    }
+    if (list.view.hidden) {
+        list.view.hidden = NO;
+        [[list table] reloadData];
+        [[list table] layoutIfNeeded];
+    }
     CGFloat width = view.bounds.size.width;
     if (width < 1) return;
     UITableView *table = [list table];
@@ -319,8 +479,8 @@ static void PL27Mount(UICollectionView *view) {
     objc_setAssociatedObject(view, &PL27FooterKey, list, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     [host addChildViewController:list];
     UIView *panel = list.view;
-    panel.hidden = !list.specifiers.count;
     panel.frame = CGRectMake(0, view.contentSize.height, view.bounds.size.width, 180);
+    panel.hidden = !list.specifiers.count;
     panel.accessibilityIdentifier = @"PL27Sidebar";
     UITableView *table = [list table];
     table.scrollEnabled = NO;
@@ -333,7 +493,13 @@ static void PL27Mount(UICollectionView *view) {
     [[NSNotificationCenter defaultCenter] addObserver:list
         selector:@selector(pl27KeyboardDidHide:)
         name:UIKeyboardDidHideNotification object:nil];
+    UITapGestureRecognizer *tap = [[[UITapGestureRecognizer alloc] initWithTarget:list action:@selector(pl27SelectResult:)] autorelease];
+    tap.delegate = list;
+    tap.cancelsTouchesInView = NO;
+    [view addGestureRecognizer:tap];
     [panel layoutIfNeeded];
+    if ([[NSFileManager defaultManager] isReadableFileAtPath:@"/var/jb/Library/PreferenceLoader/Preferences"])
+        PL27Index(list.specifiers);
     PL27Layout(view);
 }
 
@@ -359,6 +525,9 @@ static void PL27Mount(UICollectionView *view) {
 #if ROOTLESS
 	if (@available(iOS 27.0, *)) {
 		if ([[NSBundle mainBundle].bundleIdentifier isEqualToString:@"com.apple.Preferences"]) {
+			if (NSClassFromString(@"ISIconFactory")) {
+				%init(PL27IconsGroup);
+			}
 			%init(Settings27);
 		}
 		return;

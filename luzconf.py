@@ -100,7 +100,7 @@ modules = [
         "tweak",
         filter={"bundles": ["com.apple.Preferences"]},
         use_arc=False,
-        frameworks=["UIKit"],
+        frameworks=["UIKit", "CoreSpotlight"] if meta.rootless else ["UIKit"],
         private_frameworks=["Preferences"],
         libraries=["prefs"],
         after_stage=create_preference_folders,

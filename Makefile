@@ -34,6 +34,7 @@ PreferenceLoader_LIBRARIES = prefs
 PreferenceLoader_CFLAGS = -I.
 PreferenceLoader_LDFLAGS = -L$(THEOS_OBJ_DIR) -rpath /var/jb/usr/lib -rpath /usr/lib
 ifeq ($(ROOTLESS),1)
+PreferenceLoader_FRAMEWORKS += CoreSpotlight
 PreferenceLoader_INSTALL_PATH = $(INSTALL_PREFIX)/usr/lib/TweakInject
 else
 PreferenceLoader_INSTALL_PATH = $(INSTALL_PREFIX)/Library/MobileSubstrate/DynamicLibraries
