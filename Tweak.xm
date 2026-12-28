@@ -145,6 +145,7 @@ extern NSString *const PSLazilyLoadedBundleKey;
 - (PSViewController *)controllerForSpecifier:(PSSpecifier *)specifier;
 @end
 @interface PL27ListController : PSListController
+@property(nonatomic, retain) UIView *pl27Preview;
 @end
 
 // 使用独立 UIKit 栈承接原生推入和交互式返回，不改写 SwiftUI 的路由。
@@ -167,6 +168,48 @@ extern NSString *const PSLazilyLoadedBundleKey;
 @end
 
 @implementation PL27ListController
+- (void)dealloc {
+    [_pl27Preview removeFromSuperview];
+    [_pl27Preview release];
+    [super dealloc];
+}
+
+// 搜索过渡期间只展示插件区域的正常画面，避免临时安全区改变行高。
+- (void)pl27KeyboardWillShow:(NSNotification *)notification {
+    UIView *panel = self.viewIfLoaded;
+    if (!panel.window || _pl27Preview || panel.hidden || panel.alpha != 1) return;
+    UIView *root = panel.window.rootViewController.view;
+    if (![panel isDescendantOfView:root]) return;
+    for (UIViewController *child in panel.window.rootViewController.childViewControllers)
+        if ([child isKindOfClass:[PL27Navigation class]]) return;
+    if (!CGRectIntersectsRect([panel convertRect:panel.bounds toView:panel.window], panel.window.bounds)) return;
+    UIView *preview = [panel snapshotViewAfterScreenUpdates:NO];
+    if (!preview) return;
+    preview.userInteractionEnabled = NO;
+    preview.accessibilityElementsHidden = YES;
+    preview.frame = panel.frame;
+    self.pl27Preview = preview;
+    [panel.superview insertSubview:preview aboveSubview:panel];
+    panel.alpha = 0;
+}
+
+// 搜索键盘收起后，重新测量受临时安全区影响的 SwiftUI 单元格。
+- (void)pl27KeyboardDidHide:(NSNotification *)notification {
+    if (!self.viewIfLoaded.window && !_pl27Preview) return;
+    [UIView performWithoutAnimation:^{
+        UITableView *table = [self table];
+        [table reloadData];
+        [table layoutIfNeeded];
+        if (self.pl27Preview) {
+            self.view.alpha = 1;
+            [self.pl27Preview removeFromSuperview];
+            self.pl27Preview = nil;
+        }
+        [self.view.superview setNeedsLayout];
+        [self.view.superview layoutIfNeeded];
+    }];
+}
+
 - (void)tableView:(UITableView *)table didSelectRowAtIndexPath:(NSIndexPath *)index {
     [table deselectRowAtIndexPath:index animated:YES];
     if (self.presentedViewController) return;
@@ -250,8 +293,11 @@ static void PL27Layout(UICollectionView *view) {
     CGFloat width = view.bounds.size.width;
     if (width < 1) return;
     UITableView *table = [list table];
-    CGFloat height = MAX(table.contentSize.height, 52 * list.specifiers.count + 32);
+    CGFloat height = list.pl27Preview ? list.pl27Preview.bounds.size.height :
+        MAX(table.contentSize.height, 52 * list.specifiers.count + 32);
     CGRect frame = CGRectMake(0, ceil(view.contentSize.height), width, ceil(height));
+    if (list.pl27Preview && !CGRectEqualToRect(list.pl27Preview.frame, frame))
+        list.pl27Preview.frame = frame;
     if (!CGRectEqualToRect(list.view.frame, frame)) list.view.frame = frame;
     CGFloat previous = [objc_getAssociatedObject(view, &PL27InsetKey) doubleValue];
     UIEdgeInsets inset = view.contentInset;
@@ -281,6 +327,12 @@ static void PL27Mount(UICollectionView *view) {
     table.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
     [view addSubview:panel];
     [list didMoveToParentViewController:host];
+    [[NSNotificationCenter defaultCenter] addObserver:list
+        selector:@selector(pl27KeyboardWillShow:)
+        name:UIKeyboardWillShowNotification object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:list
+        selector:@selector(pl27KeyboardDidHide:)
+        name:UIKeyboardDidHideNotification object:nil];
     [panel layoutIfNeeded];
     PL27Layout(view);
 }
